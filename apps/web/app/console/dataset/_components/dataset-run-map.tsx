@@ -11,7 +11,12 @@ import { Table, tableFromIPC } from 'apache-arrow'
 import { PMTiles, Header as PMTilesHeader } from 'pmtiles'
 import { useQuery } from '@tanstack/react-query'
 
-import { COGLayer, MosaicLayer } from '@developmentseed/deck.gl-geotiff'
+import {
+  COGLayer,
+  MosaicLayer,
+  texture,
+  type GetTileDataOptions,
+} from '@developmentseed/deck.gl-geotiff'
 import { DatasetRunListItem } from '../_hooks'
 
 // --- Types ---
@@ -22,13 +27,29 @@ type ResolvedCategory = {
   rgb: [number, number, number]
 }
 
+type DataTexture = ReturnType<GetTileDataOptions['device']['createTexture']>
+
 type ColormapModule = {
-  module: { name: string; inject: Record<string, string> }
+  name: string
+  inject: Record<string, string>
+  getUniforms: (props: { dataTexture: DataTexture }) => {
+    dataTexture: DataTexture
+  }
+}
+
+/** Unsigned-int and float COGs need different shaders to read pixel values. */
+type ColormapModules = { unorm: ColormapModule; float: ColormapModule }
+
+type TileData = {
+  texture: DataTexture
+  isFloat: boolean
+  width: number
+  height: number
+  byteLength: number
 }
 
 /** Custom props for ColorMappedCOGLayer, not part of deck.gl's type system. */
 type ColorMappedCOGProps = {
-  colormapModule: ColormapModule
   onCogError?: (msg: string) => void
 }
 
@@ -75,19 +96,30 @@ function glslVec4(r: number, g: number, b: number, a: number): string {
 /**
  * Build a GLSL colormap snippet for the deck.gl render pipeline.
  * If categories are provided, each pixel value maps to its colour.
- * Otherwise any non-zero, non-255 pixel renders as the fallback colour.
+ * Otherwise any positive pixel renders as the fallback colour
+ * (excluding 255 for unsigned ints, which is treated as nodata).
  */
 function buildColormap(
   categories: ResolvedCategory[] | null,
   fallbackRgb: [number, number, number],
+  isFloat: boolean,
 ): string {
-  const lines: string[] = ['float byteVal = floor(color.r * 255.0 + 0.5);']
+  // Unsigned-int textures are sampled normalised to [0, 1]; float textures
+  // are sampled as raw values (NaN nodata fails every comparison below).
+  const lines: string[] = [
+    'color = texture(dataTexture, geometry.uv);',
+    isFloat
+      ? 'float byteVal = color.r;'
+      : 'float byteVal = floor(color.r * 255.0 + 0.5);',
+  ]
   const transparent = 'color = vec4(0.0, 0.0, 0.0, 0.0);'
 
   if (!categories || categories.length === 0) {
     const [r, g, b] = fallbackRgb.map((c) => c / 255)
     lines.push(
-      `if (byteVal > 0.0 && byteVal < 255.0) {`,
+      isFloat
+        ? `if (byteVal > 0.0) {`
+        : `if (byteVal > 0.0 && byteVal < 255.0) {`,
       `  color = ${glslVec4(r!, g!, b!, DATASET_OPACITY)};`,
       `} else {`,
       `  ${transparent}`,
@@ -113,14 +145,52 @@ function makeColormapModule(
   name: string,
   categories: ResolvedCategory[] | null,
   fallbackRgb: [number, number, number],
+  isFloat: boolean,
 ): ColormapModule {
   return {
-    module: {
-      name,
-      inject: {
-        'fs:DECKGL_FILTER_COLOR': buildColormap(categories, fallbackRgb),
-      },
+    name,
+    inject: {
+      'fs:#decl': 'uniform sampler2D dataTexture;',
+      'fs:DECKGL_FILTER_COLOR': buildColormap(categories, fallbackRgb, isFloat),
     },
+    getUniforms: ({ dataTexture }) => ({ dataTexture }),
+  }
+}
+
+/**
+ * Load a COG tile as a single-band texture. Replaces deck.gl-geotiff's default
+ * pipeline, which only supports unsigned-int COGs.
+ */
+async function getTileData(
+  image: Parameters<
+    NonNullable<ConstructorParameters<typeof COGLayer>[0]['getTileData']>
+  >[0],
+  { device, x, y, signal, pool }: GetTileDataOptions,
+): Promise<TileData> {
+  const { array } = await image.fetchTile(x, y, {
+    boundless: false,
+    pool,
+    signal,
+  })
+  const data = array.layout === 'band-separate' ? array.bands[0]! : array.data
+  const { samplesPerPixel, bitsPerSample, sampleFormat } = image.cachedTags
+  return {
+    texture: device.createTexture({
+      data,
+      format: texture.inferTextureFormat(
+        samplesPerPixel,
+        bitsPerSample,
+        sampleFormat,
+      ),
+      width: array.width,
+      height: array.height,
+      // Float textures can't be linearly filtered without an extension.
+      sampler: { minFilter: 'nearest', magFilter: 'nearest' },
+    }),
+    isFloat: sampleFormat[0] === 3, // SampleFormat.Float
+    width: array.width,
+    height: array.height,
+    byteLength: data.byteLength,
   }
 }
 
@@ -170,8 +240,7 @@ type ColorMappedCOGLayerProps = ConstructorParameters<typeof COGLayer>[0] &
   ColorMappedCOGProps
 
 /**
- * Subclass COGLayer to append a colormap to the default render pipeline.
- * Accepts `colormapModule` and `onCogError` as custom props.
+ * Subclass COGLayer to report GeoTIFF parse errors via `onCogError`.
  */
 class ColorMappedCOGLayer extends COGLayer {
   static layerName = 'ColorMappedCOGLayer'
@@ -191,25 +260,7 @@ class ColorMappedCOGLayer extends COGLayer {
       const msg = err instanceof Error ? err.message : String(err)
       console.warn('[ColorMappedCOGLayer] _parseGeoTIFF failed:', msg)
       this.customProps.onCogError?.(msg)
-      return
     }
-
-    // Inject colormap shader module into the render pipeline
-    const originalRenderTile = this.state.defaultRenderTile
-    if (!originalRenderTile) return
-
-    const colormapMod = this.customProps.colormapModule
-    type RenderTileFn = NonNullable<typeof originalRenderTile>
-    type TileData = Parameters<RenderTileFn>[0]
-    this.setState({
-      defaultRenderTile: (data: TileData) => {
-        const result = originalRenderTile(data) as {
-          renderPipeline?: ColormapModule[]
-        }
-        result.renderPipeline?.push(colormapMod)
-        return result
-      },
-    })
   }
 }
 
@@ -239,7 +290,7 @@ export const DatasetRunMap = ({
   /** Which asset to render from STAC-GeoParquet. If omitted, picks first available. */
   const datasetAsset = datasetStyle?.asset ?? null
 
-  const { baseRgb, resolvedCategories, colormapModule } = useMemo(() => {
+  const { baseRgb, resolvedCategories, colormapModules } = useMemo(() => {
     const rgb = parseColorToRgb(datasetStyle?.color ?? DEFAULT_COLOR)
 
     const cats: ResolvedCategory[] | null = datasetStyle?.values
@@ -252,13 +303,13 @@ export const DatasetRunMap = ({
           .filter((c) => !isNaN(c.value))
       : null
 
-    const mod = makeColormapModule(
-      `colormap-${datasetAsset ?? 'default'}`,
-      cats,
-      rgb,
-    )
+    const name = `colormap-${datasetAsset ?? 'default'}`
+    const mods: ColormapModules = {
+      unorm: makeColormapModule(`${name}-unorm`, cats, rgb, false),
+      float: makeColormapModule(`${name}-float`, cats, rgb, true),
+    }
 
-    return { baseRgb: rgb, resolvedCategories: cats, colormapModule: mod }
+    return { baseRgb: rgb, resolvedCategories: cats, colormapModules: mods }
   }, [datasetAsset, datasetStyle])
 
   // --- Data fetching ---
@@ -518,12 +569,22 @@ export const DatasetRunMap = ({
         overrides: Record<string, string | AbortSignal | undefined>,
       ) =>
         ({
-          colormapModule,
+          getTileData,
+          renderTile: (data: TileData) => ({
+            renderPipeline: [
+              {
+                module: data.isFloat
+                  ? colormapModules.float
+                  : colormapModules.unorm,
+                props: { dataTexture: data.texture },
+              },
+            ],
+          }),
           onCogError: setCogError,
           ...overrides,
           // Cast through the subclass constructor type to satisfy deck.gl-geotiff's
           // broken MinimalDataT/DefaultDataT generics.
-        }) as ConstructorParameters<typeof ColorMappedCOGLayer>[0]
+        }) as unknown as ConstructorParameters<typeof ColorMappedCOGLayer>[0]
 
       if (mosaicSources.length === 1 && mosaicSources[0]) {
         layerList.push(
@@ -554,7 +615,7 @@ export const DatasetRunMap = ({
     }
 
     return layerList
-  }, [dataType, zoom, mosaicSources, cogMinZoom, colormapModule, baseRgb])
+  }, [dataType, zoom, mosaicSources, cogMinZoom, colormapModules, baseRgb])
 
   // --- Legend entries ---
 
